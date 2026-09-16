@@ -110,9 +110,12 @@ TRUST_LOCAL_PATTERN = re.compile(r"/assets/(img|sound)/")
    chrome.exe --proxy-server="127.0.0.1:8888"
    ```
 
-3. 首次启动代理后,访问 `http://mitm.it`,下载并安装对应系统的 mitmproxy CA 证书(用于解密 HTTPS 流量),安装到"受信任的根证书颁发机构"。
+   也可以配合Zero Omega使用，这样浏览器就不用添加上面的参数了:
+   <img width="729" height="715" alt="Image" src="https://github.com/user-attachments/assets/6825ea85-1417-4634-8cef-f506c5f7f9a6" />
 
-4. 重启浏览器,正常游玩游戏。cache_log.txt(位于脚本所在目录)会打印以下几种状态,便于确认工作情况:
+4. 首次启动代理后,访问 `http://mitm.it`,下载并安装对应系统的 mitmproxy CA 证书(用于解密 HTTPS 流量),安装到"受信任的根证书颁发机构"。
+
+5. 重启浏览器,正常游玩游戏。cache_log.txt(位于脚本所在目录)会打印以下几种状态,便于确认工作情况:
    - `[首次缓存]`:本地无缓存,已从服务器下载并保存
    - `[直接命中,未验证]`:命中 `TRUST_LOCAL_PATTERN` 规则(默认 img/sound),本地有文件直接使用,未发起任何网络请求验证
    - `[命中,304确认未变]`:本地缓存有效,服务器确认无变化,未重新下载
