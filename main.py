@@ -3,15 +3,10 @@ import json
 import time
 import hashlib
 import logging
+from email.utils import formatdate
 from mitmproxy import http
-import requests
 
-from config import (
-    LOCAL_ROOT, TARGET_DOMAIN_PATTERN, REQUEST_TIMEOUT, CACHE_LOG_FILE,
-    UPSTREAM_PROXY, TRUST_LOCAL_PATTERN,
-)
-
-PROXIES = {"http": UPSTREAM_PROXY, "https": UPSTREAM_PROXY} if UPSTREAM_PROXY else None
+from config import LOCAL_ROOT, TARGET_DOMAIN_PATTERN, CACHE_LOG_FILE, TRUST_LOCAL_PATTERN
 
 _handler = logging.FileHandler(CACHE_LOG_FILE, mode="w", encoding="utf-8")
 _handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
@@ -21,12 +16,16 @@ logger.setLevel(logging.INFO)
 logger.addHandler(_handler)
 logger.addHandler(logging.StreamHandler())
 
+# flow.metadata 里用来记录"这次请求已带上本地缓存的校验头"的键
+META_KEY = "gbf_cache_meta"
+
 
 def is_target(host: str) -> bool:
     return bool(TARGET_DOMAIN_PATTERN.search(host))
 
 
 def is_trust_local(path: str) -> bool:
+    """匹配到这些路径规则时,只要本地有文件就直接用,不发条件请求验证"""
     return bool(TRUST_LOCAL_PATTERN.search(path))
 
 
@@ -73,17 +72,37 @@ def save_meta(meta_file: str, headers, content: bytes):
         json.dump(meta, f)
 
 
-def build_headers_from_meta(meta: dict) -> dict:
+def build_headers_from_meta(meta: dict, refresh_date: bool = False) -> dict:
     """优先使用保存的完整响应头;兼容旧版本没有存 headers 字段的情况,退化为只给 Content-Type"""
     saved = meta.get("headers")
     if saved:
-        return dict(saved)
-    return {"Content-Type": meta.get("ct", "application/octet-stream")}
+        headers = dict(saved)
+    else:
+        # 旧版本/旧工具留下的缓存记录没有保存完整响应头,只能用记录里已有的字段还原。
+        # ETag / Last-Modified 必须带上:浏览器没有它们就既算不出新鲜期、也没法验证,每次都得重新请求。
+        headers = {"Content-Type": meta.get("ct", "application/octet-stream")}
+        if meta.get("ETag"):
+            headers["ETag"] = meta["ETag"]
+        if meta.get("LastModified"):
+            headers["Last-Modified"] = meta["LastModified"]
+    if refresh_date:
+        # 保存下来的 Date / Age 是首次下载时的值。原样返回的话,浏览器会按"这份响应已经存在好几天"
+        # 计算新鲜度,一到手就判定过期,之后每次刷新都要重新发请求。
+        # 所以像真正的服务器那样,返回当前时间作为 Date,并去掉 Age。
+        for key in [k for k in headers if k.lower() in ("date", "age")]:
+            del headers[key]
+        headers["Date"] = formatdate(usegmt=True)
+    return headers
+
+
+def serve_local(flow: http.HTTPFlow, local_file: str, meta: dict, refresh_date: bool = False) -> None:
+    with open(local_file, "rb") as f:
+        content = f.read()
+    flow.response = http.Response.make(200, content, build_headers_from_meta(meta, refresh_date))
 
 
 def request(flow: http.HTTPFlow) -> None:
-    host = flow.request.pretty_host
-    if not is_target(host):
+    if not is_target(flow.request.pretty_host):
         return
 
     local_file, meta_file = get_paths(flow.request.path.split("?")[0])
@@ -92,63 +111,46 @@ def request(flow: http.HTTPFlow) -> None:
     if not (meta and os.path.exists(local_file)):
         return
 
+    # 命中"完全信任本地"的路径规则(默认 img/sound):直接用本地文件,不发请求验证
     if is_trust_local(flow.request.path):
-        with open(local_file, "rb") as f:
-            content = f.read()
-        flow.response = http.Response.make(
-            200, content,
-            build_headers_from_meta(meta)
-        )
+        # 只有这类资源(默认 img/sound)才刷新 Date,让浏览器能直接复用自己的磁盘缓存;
+        # js/css 等走下面的 304 确认流程,保持原样,浏览器仍会每次来代理重新确认
+        serve_local(flow, local_file, meta, refresh_date=True)
         logger.info(f"[直接命中,未验证] {flow.request.path}")
         return
 
-    headers = {}
+    # 其余资源:给这次发往服务器的请求带上本地缓存的校验头,
+    # 服务器回 304 就用本地文件,回 200 就更新本地缓存(见 response())
+    for name in ("If-None-Match", "If-Modified-Since"):
+        flow.request.headers.pop(name, None)
     if meta.get("ETag"):
-        headers["If-None-Match"] = meta["ETag"]
+        flow.request.headers["If-None-Match"] = meta["ETag"]
     if meta.get("LastModified"):
-        headers["If-Modified-Since"] = meta["LastModified"]
-
-    try:
-        real_url = flow.request.pretty_url
-        resp = requests.get(real_url, headers=headers, timeout=REQUEST_TIMEOUT, stream=True, proxies=PROXIES)
-
-        if resp.status_code == 304:
-            with open(local_file, "rb") as f:
-                content = f.read()
-            flow.response = http.Response.make(
-                200, content,
-                build_headers_from_meta(meta)
-            )
-            logger.info(f"[命中,304确认未变] {flow.request.path}")
-        else:
-            new_content = resp.content
-            os.makedirs(os.path.dirname(local_file), exist_ok=True)
-            with open(local_file, "wb") as f:
-                f.write(new_content)
-            save_meta(meta_file, resp.headers, new_content)
-
-            flow.response = http.Response.make(
-                200, new_content,
-                filter_headers(resp.headers)
-            )
-            logger.info(f"[已更新] {flow.request.path}")
-
-    except requests.RequestException as e:
-        with open(local_file, "rb") as f:
-            content = f.read()
-        flow.response = http.Response.make(
-            200, content,
-            build_headers_from_meta(meta)
-        )
-        logger.info(f"[网络异常,降级用本地] {flow.request.path} ({e})")
+        flow.request.headers["If-Modified-Since"] = meta["LastModified"]
+    flow.metadata[META_KEY] = meta
 
 
 def response(flow: http.HTTPFlow) -> None:
-    host = flow.request.pretty_host
-    if not is_target(host) or flow.response is None:
+    if not is_target(flow.request.pretty_host) or flow.response is None:
         return
 
     local_file, meta_file = get_paths(flow.request.path.split("?")[0])
+    meta = flow.metadata.get(META_KEY)
+
+    if meta is not None:
+        # 这次请求带了本地缓存的校验头
+        if flow.response.status_code == 304:
+            serve_local(flow, local_file, meta)
+            logger.info(f"[命中,304确认未变] {flow.request.path}")
+            return
+        if flow.response.status_code == 200:
+            content = flow.response.content
+            os.makedirs(os.path.dirname(local_file), exist_ok=True)
+            with open(local_file, "wb") as f:
+                f.write(content)
+            save_meta(meta_file, flow.response.headers, content)
+            logger.info(f"[已更新] {flow.request.path}")
+        return
 
     if not os.path.exists(local_file) and flow.response.status_code == 200:
         content = flow.response.content
@@ -157,3 +159,4 @@ def response(flow: http.HTTPFlow) -> None:
             f.write(content)
         save_meta(meta_file, flow.response.headers, content)
         logger.info(f"[首次缓存] {flow.request.path}")
+
