@@ -92,6 +92,46 @@ def free_port(port):
             raise RuntimeError(f"端口 {port} 已被其他程序占用({name or '未知进程'},PID {pid}),请换一个端口。")
 
 
+class NoiseFilter:
+    """过滤 Windows 上 asyncio 的无害噪音:对方(浏览器或服务器)突然断开连接时,
+    asyncio 清理连接会抛出 ConnectionResetError [WinError 10054],mitmdump 把它打印成一段
+    "Unhandled error in task" 回溯。这段回溯只出现在 asyncio 内部,不影响功能,只会刷屏。
+
+    mitmdump 的输出是逐行到达的,所以遇到回溯的开头就先缓存起来,读完整段再判断:
+    只有同时包含 ConnectionResetError 和 proactor_events 的才丢弃,其他回溯原样显示。"""
+
+    HEADER = "Unhandled error in task"
+    MAX_BUFFER = 40  # 防止异常情况下一直缓存不放
+
+    def __init__(self):
+        self.buf = None
+
+    def feed(self, line):
+        """传入一行输出,返回此刻应该显示的行(可能为空)"""
+        if self.buf is None:
+            if self.HEADER in line:
+                self.buf = [line]
+                return []
+            return [line]
+
+        self.buf.append(line)
+        # 回溯的结束行是顶格的 "异常类型: 说明";"Traceback ..." 开头和缩进的行都属于回溯正文
+        ended = bool(line) and not line[0].isspace() and not line.startswith("Traceback")
+        if not ended and len(self.buf) < self.MAX_BUFFER:
+            return []
+
+        block, self.buf = self.buf, None
+        text = "\n".join(block)
+        if "ConnectionResetError" in text and "proactor_events" in text:
+            return []
+        return block
+
+    def flush(self):
+        """进程结束时,把还没判断完的缓存行原样放出来"""
+        block, self.buf = self.buf or [], None
+        return block
+
+
 class ProxyRunner:
     """负责启动/停止 mitmdump 子进程,并把它的输出逐行回调出来(回调在后台线程里执行)"""
 
@@ -123,8 +163,12 @@ class ProxyRunner:
         threading.Thread(target=self._pump, args=(self.proc,), daemon=True).start()
 
     def _pump(self, proc):
+        noise = NoiseFilter()
         for raw in proc.stdout:
-            self.on_line(raw.decode("utf-8", errors="replace").rstrip())
+            for line in noise.feed(raw.decode("utf-8", errors="replace").rstrip()):
+                self.on_line(line)
+        for line in noise.flush():
+            self.on_line(line)
         self.on_exit(proc.wait())
 
     def stop(self):
